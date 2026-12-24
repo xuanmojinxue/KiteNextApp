@@ -1,0 +1,8 @@
+.build/
+dist/
+private/
+assets/kite-next
+assets/kite-ebpf
+*.keystore
+*.jks
+*.apk
