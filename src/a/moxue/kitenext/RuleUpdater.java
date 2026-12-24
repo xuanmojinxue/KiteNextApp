@@ -103,15 +103,21 @@ public final class RuleUpdater {
         writeList(directFile, "# Exported from xuanmojinxue/kite-rules-dat (CN + MERGED-*)", direct);
         writeList(proxyFile, "# Exported from xuanmojinxue/kite-rules-dat (PROXY)", proxy);
 
+        String verDir;
         try {
             String rulesDir = KiteCtl.RULES_DIR;
-            String cmd = "mkdir -p " + rulesDir + " && "
-                    + "cp " + directFile.getAbsolutePath() + " " + rulesDir + "/cn_direct.txt.tmp && "
-                    + "cp " + proxyFile.getAbsolutePath() + " " + rulesDir + "/proxy_domains.txt.tmp && "
-                    + "chmod 644 " + rulesDir + "/cn_direct.txt.tmp " + rulesDir + "/proxy_domains.txt.tmp && "
-                    + "test -s " + rulesDir + "/cn_direct.txt.tmp && "
-                    + "mv -f " + rulesDir + "/cn_direct.txt.tmp " + rulesDir + "/cn_direct.txt && "
-                    + "mv -f " + rulesDir + "/proxy_domains.txt.tmp " + rulesDir + "/proxy_domains.txt";
+            String ver = remoteSha.substring(0, 16);
+            verDir = rulesDir + "/versions/" + ver;
+            String cmd = "set -e; "
+                    + "mkdir -p " + verDir + " && "
+                    + "cp " + directFile.getAbsolutePath() + " " + verDir + "/cn_direct.txt && "
+                    + "cp " + proxyFile.getAbsolutePath() + " " + verDir + "/proxy_domains.txt && "
+                    + "chmod 644 " + verDir + "/cn_direct.txt " + verDir + "/proxy_domains.txt && "
+                    + "test -s " + verDir + "/cn_direct.txt && "
+                    + "ln -sfn versions/" + ver + " " + rulesDir + "/current && "
+                    + "ln -sfn " + verDir + "/cn_direct.txt " + rulesDir + "/cn_direct.txt && "
+                    + "ln -sfn " + verDir + "/proxy_domains.txt " + rulesDir + "/proxy_domains.txt && "
+                    + "ls -1dt " + rulesDir + "/versions/* 2>/dev/null | tail -n +3 | xargs rm -rf 2>/dev/null || true";
             KiteCtl.execSuChecked(cmd);
         } finally {
             //noinspection ResultOfMethodCallIgnored
@@ -120,7 +126,8 @@ public final class RuleUpdater {
             proxyFile.delete();
         }
 
-        boolean reloaded = KiteCtl.hotReloadFromDisk();
+        // Reload daemon using the exact immutable version directory so both files match one snapshot.
+        boolean reloaded = KiteCtl.hotReloadWithRulesDir(verDir);
         prefs.edit()
                 .putString(KEY_RULE_SHA, remoteSha)
                 .putLong(KEY_RULE_UPDATED, System.currentTimeMillis())

@@ -312,9 +312,22 @@ public final class KiteCtl {
 
     /** Trigger a live zero-downtime hot reload of PolicySnapshot + DomainRules from kite.toml. */
     public static boolean hotReloadFromDisk() {
+        return hotReloadWithRulesDir(null);
+    }
+
+    /** Hot reload using a specific immutable versioned rules directory when supplied. */
+    public static boolean hotReloadWithRulesDir(String rulesDirOverride) {
         try {
             String toml = execSu("cat " + CFG_PATH + " 2>/dev/null");
             if (toml.isEmpty()) return false;
+            if (rulesDirOverride != null && !rulesDirOverride.isEmpty()) {
+                toml = toml.replaceAll(
+                        "(?m)^direct_domains_file\\s*=\\s*\"[^\"]*\"",
+                        "direct_domains_file = \"" + rulesDirOverride + "/cn_direct.txt\"");
+                toml = toml.replaceAll(
+                        "(?m)^proxy_domains_file\\s*=\\s*\"[^\"]*\"",
+                        "proxy_domains_file = \"" + rulesDirOverride + "/proxy_domains.txt\"");
+            }
             JSONObject payload = new JSONObject();
             payload.put("cmd", "reload");
             payload.put("toml", toml);
