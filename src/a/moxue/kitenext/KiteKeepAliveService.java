@@ -48,7 +48,7 @@ public final class KiteKeepAliveService extends Service {
                 ? new Notification.Builder(this, CHANNEL_ID)
                 : new Notification.Builder(this);
         Notification n = nb
-                .setSmallIcon(R.drawable.ic_power)
+                .setSmallIcon(R.drawable.ic_paper_plane)
                 .setContentTitle("KiteNext 运行中")
                 .setContentText(sub)
                 .setOngoing(true)

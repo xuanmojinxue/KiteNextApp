@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="a.moxue.kitenext"
-    android:versionCode="14"
-    android:versionName="0.9.2">
+    android:versionCode="15"
+    android:versionName="0.9.3">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.INTERNET" />
@@ -13,7 +13,7 @@
 
     <application
         android:allowBackup="false"
-        android:icon="@drawable/ic_launcher"
+        android:icon="@mipmap/ic_launcher"
         android:label="KiteNext"
         android:supportsRtl="false"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
@@ -30,7 +30,7 @@
         <service
             android:name=".KiteTileService"
             android:exported="true"
-            android:icon="@drawable/ic_power"
+            android:icon="@drawable/ic_paper_plane"
             android:label="KiteNext"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
