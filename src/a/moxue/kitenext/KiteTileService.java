@@ -104,15 +104,32 @@ public final class KiteTileService extends TileService {
             BufferedReader br = new BufferedReader(
                     new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
             String line = br.readLine();
-            if (line == null) return false;
-            return new JSONObject(line).optBoolean("ok", false);
+            if (line != null) {
+                return new JSONObject(line).optBoolean("ok", false);
+            }
         } catch (Exception ignored) {
-            return false;
+            // SELinux fallback via su ctl
         } finally {
             try {
                 sock.close();
             } catch (Exception ignored) {
             }
+        }
+        try {
+            Process p = new ProcessBuilder("su", "-c",
+                    BIN_PATH + " ctl --sock " + SOCK_PATH + " '{\"cmd\":\"status\"}' 2>/dev/null")
+                    .redirectErrorStream(true).start();
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(
+                    new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                String l;
+                while ((l = br.readLine()) != null) sb.append(l);
+            }
+            p.waitFor();
+            int start = sb.indexOf("{");
+            return start >= 0 && new JSONObject(sb.substring(start)).optBoolean("ok", false);
+        } catch (Exception ignored) {
+            return false;
         }
     }
 

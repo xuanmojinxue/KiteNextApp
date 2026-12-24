@@ -1278,7 +1278,7 @@ public final class MainActivity extends Activity {
     private JSONObject sendUdsCommand(String jsonLine) {
         LocalSocket sock = new LocalSocket();
         try {
-            sock.setSoTimeout(1500);
+            sock.setSoTimeout(1200);
             sock.connect(new LocalSocketAddress(SOCK_PATH, LocalSocketAddress.Namespace.FILESYSTEM));
             OutputStream out = sock.getOutputStream();
             out.write((jsonLine + "\n").getBytes(StandardCharsets.UTF_8));
@@ -1286,14 +1286,22 @@ public final class MainActivity extends Activity {
             BufferedReader br = new BufferedReader(
                     new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
             String line = br.readLine();
-            return line == null ? null : new JSONObject(line);
+            if (line != null) return new JSONObject(line);
         } catch (Exception ignored) {
-            return null;
+            // SELinux may block untrusted_app from traversing /data/adb; fall back to su ctl.
         } finally {
             try {
                 sock.close();
             } catch (IOException ignored) {
             }
+        }
+        try {
+            String safe = jsonLine.replace("'", "'\\''");
+            String out = execSu(BIN_PATH + " ctl --sock " + SOCK_PATH + " '" + safe + "' 2>/dev/null");
+            int start = out.indexOf('{');
+            return start >= 0 ? new JSONObject(out.substring(start)) : null;
+        } catch (Exception ignored) {
+            return null;
         }
     }
 
