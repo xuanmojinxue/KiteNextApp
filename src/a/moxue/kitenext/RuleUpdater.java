@@ -74,18 +74,19 @@ public final class RuleUpdater {
 
     public static UpdateResult checkAndUpdate(Context ctx, SharedPreferences prefs, boolean force) throws Exception {
         String remoteSha = fetchText(GEOSITE_SHA_URL, MAX_SHA_BYTES).trim().split("\\s+")[0].toLowerCase();
+        if (!remoteSha.matches("[0-9a-f]{64}")) {
+            throw new IllegalStateException("规则库 SHA-256 格式异常，已拒绝更新");
+        }
         String localSha = prefs.getString(KEY_RULE_SHA, "");
-        if (!force && !remoteSha.isEmpty() && remoteSha.equals(localSha)) {
+        if (!force && remoteSha.equals(localSha)) {
             prefs.edit().putLong(KEY_RULE_UPDATED, System.currentTimeMillis()).apply();
             return new UpdateResult(false, 0, 0, "规则库已是最新");
         }
 
         byte[] data = fetchBytes(GEOSITE_URL, MAX_GEOSITE_BYTES);
-        if (remoteSha.matches("[0-9a-f]{64}")) {
-            String actualSha = sha256Hex(data);
-            if (!remoteSha.equals(actualSha)) {
-                throw new IllegalStateException("规则库 SHA-256 校验失败");
-            }
+        String actualSha = sha256Hex(data);
+        if (!remoteSha.equals(actualSha)) {
+            throw new IllegalStateException("规则库 SHA-256 校验失败");
         }
 
         TreeSet<String> direct = new TreeSet<>();
