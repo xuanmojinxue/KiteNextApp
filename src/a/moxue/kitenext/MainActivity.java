@@ -11,6 +11,7 @@ import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.PorterDuff;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -35,11 +36,14 @@ import android.widget.Toast;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.text.Collator;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -136,18 +140,26 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private static final class AppFilterState {
+        String query = "";
+        boolean showSystem = false;
+    }
+
     private static final class AppFilterWatcher implements TextWatcher {
         private final LinearLayout container;
         private final List<AppRow> allApps;
         private final MainActivity owner;
-        AppFilterWatcher(MainActivity owner, LinearLayout container, List<AppRow> allApps) {
+        private final AppFilterState state;
+        AppFilterWatcher(MainActivity owner, LinearLayout container, List<AppRow> allApps, AppFilterState state) {
             this.owner = owner;
             this.container = container;
             this.allApps = allApps;
+            this.state = state;
         }
         @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
         @Override public void onTextChanged(CharSequence s, int a, int b, int c) {
-            owner.renderAppCheckList(container, allApps, s == null ? "" : s.toString());
+            state.query = s == null ? "" : s.toString();
+            owner.renderAppCheckList(container, allApps, state);
         }
         @Override public void afterTextChanged(Editable s) {}
     }
@@ -169,10 +181,16 @@ public final class MainActivity extends Activity {
         final int uid;
         final String label;
         final String pkg;
-        AppRow(int uid, String label, String pkg) {
+        final boolean userVisible;
+        final ApplicationInfo appInfo;
+        Drawable icon;
+        AppRow(int uid, String label, String pkg, boolean userVisible, ApplicationInfo appInfo, Drawable icon) {
             this.uid = uid;
             this.label = label;
             this.pkg = pkg;
+            this.userVisible = userVisible;
+            this.appInfo = appInfo;
+            this.icon = icon;
         }
     }
 
@@ -1171,6 +1189,29 @@ public final class MainActivity extends Activity {
                 .show();
     }
 
+    private String resolveAppDisplayName(PackageManager pm, Map<String, String> cache, String pkg) {
+        if (pkg == null || pkg.isEmpty()) return "未知应用";
+        String cached = cache.get(pkg);
+        if (cached != null) return cached;
+        String display;
+        if (pkg.startsWith("lan:")) {
+            display = "局域网设备 (" + pkg.substring(4) + ")";
+        } else if (pkg.startsWith("hotspot:")) {
+            display = "热点设备 (" + pkg.substring(8) + ")";
+        } else {
+            try {
+                ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
+                CharSequence cs = pm.getApplicationLabel(ai);
+                String label = cs == null ? "" : cs.toString().trim();
+                display = label.isEmpty() ? pkg : label;
+            } catch (Exception e) {
+                display = pkg;
+            }
+        }
+        cache.put(pkg, display);
+        return display;
+    }
+
     private void showLiveConnectionsDialog() {
         if (!isRunning) {
             toast("请先启动 KiteNext");
@@ -1179,6 +1220,8 @@ public final class MainActivity extends Activity {
         bg.execute(() -> {
             JSONObject resp = KiteCtl.sendCommand("{\"cmd\":\"connections\"}");
             JSONArray arr = resp == null ? null : resp.optJSONArray("connections");
+            PackageManager pm = getPackageManager();
+            Map<String, String> labelCache = new HashMap<>();
             StringBuilder sb = new StringBuilder();
             if (arr == null || arr.length() == 0) {
                 sb.append("暂无最近连接记录");
@@ -1187,10 +1230,11 @@ public final class MainActivity extends Activity {
                     JSONObject c = arr.optJSONObject(i);
                     if (c == null) continue;
                     String pkg = c.optString("pkg", "<unknown>");
+                    String appName = resolveAppDisplayName(pm, labelCache, pkg);
                     String dom = c.optString("domain", "");
                     String dst = dom.isEmpty() ? c.optString("target", "") : dom;
                     String route = "proxy".equals(c.optString("route")) ? ("代理 · " + c.optString("node")) : "直连";
-                    sb.append(pkg).append("\n  → ").append(dst).append("  [").append(route).append("]\n\n");
+                    sb.append(appName).append("\n  → ").append(dst).append("  [").append(route).append("]\n\n");
                 }
             }
             String text = sb.toString().trim();
@@ -1451,12 +1495,39 @@ public final class MainActivity extends Activity {
             List<ApplicationInfo> infos = pm.getInstalledApplications(0);
             List<AppRow> list = new ArrayList<>();
             int selfUid = getApplicationInfo().uid;
+            int userCount = 0;
             for (ApplicationInfo info : infos) {
                 if (info.uid < 10000 || info.uid == selfUid) continue;
-                list.add(new AppRow(info.uid, pm.getApplicationLabel(info).toString(), info.packageName));
+                boolean isSystemPkg = (info.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+                boolean hasLauncher = pm.getLaunchIntentForPackage(info.packageName) != null;
+                boolean userVisible = hasLauncher || !isSystemPkg;
+                CharSequence cs = pm.getApplicationLabel(info);
+                String label = cs == null ? info.packageName : cs.toString().trim();
+                if (label.isEmpty()) label = info.packageName;
+                Drawable icon = null;
+                if (userVisible) {
+                    userCount++;
+                    try {
+                        icon = pm.getApplicationIcon(info);
+                    } catch (Exception ignored) {}
+                }
+                list.add(new AppRow(info.uid, label, info.packageName, userVisible, info, icon));
             }
-            Collections.sort(list, (a, b) -> a.label.compareToIgnoreCase(b.label));
+            Collator cnCollator = Collator.getInstance(Locale.CHINA);
+            Collections.sort(list, (a, b) -> {
+                boolean aCfg = appPins.containsKey(a.pkg) || skipUids.contains(String.valueOf(a.uid));
+                boolean bCfg = appPins.containsKey(b.pkg) || skipUids.contains(String.valueOf(b.uid));
+                if (aCfg != bCfg) return aCfg ? -1 : 1;
+                if (a.userVisible != b.userVisible) return a.userVisible ? -1 : 1;
+                boolean aNamed = !a.label.equals(a.pkg);
+                boolean bNamed = !b.label.equals(b.pkg);
+                if (aNamed != bNamed) return aNamed ? -1 : 1;
+                return cnCollator.compare(a.label, b.label);
+            });
+            int totalCount = list.size();
+            int finalUserCount = userCount;
             runOnUiThread(() -> {
+                AppFilterState state = new AppFilterState();
                 LinearLayout box = new LinearLayout(this);
                 box.setOrientation(LinearLayout.VERTICAL);
                 box.setPadding(dp(16), dp(10), dp(16), dp(4));
@@ -1471,17 +1542,32 @@ public final class MainActivity extends Activity {
                 search.setBackground(th.roundRect(th.surfaceAlt, dp(10), dp(1), th.border));
                 box.addView(search);
 
+                LinearLayout optRow = new LinearLayout(this);
+                optRow.setOrientation(LinearLayout.HORIZONTAL);
+                optRow.setGravity(Gravity.CENTER_VERTICAL);
+                optRow.setPadding(dp(2), dp(6), dp(2), dp(2));
+                CheckBox sysCheck = new CheckBox(this);
+                sysCheck.setText("显示系统应用（用户应用 " + finalUserCount + " / 全部 " + totalCount + "）");
+                sysCheck.setTextColor(th.muted);
+                sysCheck.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+                optRow.addView(sysCheck);
+                box.addView(optRow);
+
                 ScrollView sv = new ScrollView(this);
                 LinearLayout listBox = new LinearLayout(this);
                 listBox.setOrientation(LinearLayout.VERTICAL);
                 sv.addView(listBox);
                 LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT, dp(360));
-                svLp.topMargin = dp(8);
+                svLp.topMargin = dp(4);
                 box.addView(sv, svLp);
 
-                search.addTextChangedListener(new AppFilterWatcher(this, listBox, list));
-                renderAppCheckList(listBox, list, "");
+                search.addTextChangedListener(new AppFilterWatcher(this, listBox, list, state));
+                sysCheck.setOnCheckedChangeListener((btn, checked) -> {
+                    state.showSystem = checked;
+                    renderAppCheckList(listBox, list, state);
+                });
+                renderAppCheckList(listBox, list, state);
 
                 new AlertDialog.Builder(this)
                         .setTitle("应用专属节点与绕过（点击配置）")
@@ -1496,45 +1582,67 @@ public final class MainActivity extends Activity {
         });
     }
 
-    void renderAppCheckList(LinearLayout container, List<AppRow> allApps, String query) {
-        String q = query.trim().toLowerCase(Locale.ROOT);
+    void renderAppCheckList(LinearLayout container, List<AppRow> allApps, AppFilterState state) {
+        String q = state.query.trim().toLowerCase(Locale.ROOT);
         container.removeAllViews();
+        PackageManager pm = getPackageManager();
         int shown = 0;
+        int limit = (state.showSystem && q.isEmpty()) ? 150 : Integer.MAX_VALUE;
+        boolean truncated = false;
         for (AppRow app : allApps) {
+            String uidKey = String.valueOf(app.uid);
+            String pinned = appPins.get(app.pkg);
+            boolean bypassed = skipUids.contains(uidKey);
+            boolean configured = (pinned != null && !pinned.isEmpty()) || bypassed;
+            if (!state.showSystem && !app.userVisible && !configured) {
+                continue;
+            }
             if (!q.isEmpty()
                     && !app.label.toLowerCase(Locale.ROOT).contains(q)
                     && !app.pkg.toLowerCase(Locale.ROOT).contains(q)) {
                 continue;
             }
-            if (shown >= 60 && q.isEmpty()) break;
+            if (shown >= limit) {
+                truncated = true;
+                break;
+            }
             shown++;
 
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(dp(6), dp(9), dp(6), dp(9));
+            row.setPadding(dp(4), dp(8), dp(4), dp(8));
+
+            ImageView iconView = new ImageView(this);
+            if (app.icon == null) {
+                try {
+                    app.icon = pm.getApplicationIcon(app.appInfo);
+                } catch (Exception ignored) {}
+            }
+            if (app.icon != null) {
+                iconView.setImageDrawable(app.icon);
+            }
+            LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(32), dp(32));
+            iconLp.rightMargin = dp(10);
+            row.addView(iconView, iconLp);
 
             LinearLayout meta = new LinearLayout(this);
             meta.setOrientation(LinearLayout.VERTICAL);
             TextView tv = new TextView(this);
             tv.setText(app.label);
             tv.setTextColor(th.text);
-            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
             tv.setTypeface(Typeface.DEFAULT_BOLD);
             tv.setSingleLine(true);
             meta.addView(tv);
 
             TextView sub = new TextView(this);
-            sub.setText(app.pkg + " · uid " + app.uid);
+            sub.setText(app.pkg);
             sub.setTextColor(th.muted);
-            sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+            sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
             sub.setSingleLine(true);
             meta.addView(sub);
             row.addView(meta, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-
-            String uidKey = String.valueOf(app.uid);
-            String pinned = appPins.get(app.pkg);
-            boolean bypassed = skipUids.contains(uidKey);
 
             TextView pill = new TextView(this);
             if (pinned != null && !pinned.isEmpty()) {
@@ -1553,14 +1661,34 @@ public final class MainActivity extends Activity {
             pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
             pill.setTypeface(Typeface.DEFAULT_BOLD);
             pill.setPadding(dp(8), dp(4), dp(8), dp(4));
-            row.addView(pill);
+            LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            pillLp.leftMargin = dp(6);
+            row.addView(pill, pillLp);
 
-            row.setOnClickListener(v -> showSingleAppPolicyPicker(app, container, allApps, query));
+            row.setOnClickListener(v -> showSingleAppPolicyPicker(app, container, allApps, state));
             container.addView(row);
+        }
+        if (shown == 0) {
+            TextView empty = new TextView(this);
+            empty.setText("未找到匹配的应用");
+            empty.setTextColor(th.muted);
+            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            empty.setGravity(Gravity.CENTER);
+            empty.setPadding(0, dp(24), 0, dp(24));
+            container.addView(empty);
+        } else if (truncated) {
+            TextView hint = new TextView(this);
+            hint.setText("仅展示前 150 项系统应用，请输入关键词精确搜索");
+            hint.setTextColor(th.muted);
+            hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            hint.setGravity(Gravity.CENTER);
+            hint.setPadding(0, dp(10), 0, dp(10));
+            container.addView(hint);
         }
     }
 
-    private void showSingleAppPolicyPicker(AppRow app, LinearLayout container, List<AppRow> allApps, String query) {
+    private void showSingleAppPolicyPicker(AppRow app, LinearLayout container, List<AppRow> allApps, AppFilterState state) {
         List<String> labels = new ArrayList<>();
         labels.add("默认分流（跟随全局规则）");
         labels.add("绕过代理（内核直连 · 重启生效）");
@@ -1598,7 +1726,7 @@ public final class MainActivity extends Activity {
                             toast(app.label + " 已锁定到 " + nodeName + "（启动后生效）");
                         }
                     }
-                    renderAppCheckList(container, allApps, query);
+                    renderAppCheckList(container, allApps, state);
                     if (bypassCountMeta != null) bypassCountMeta.setText(formatAppPolicyMeta());
                 })
                 .setNegativeButton("取消", null)
