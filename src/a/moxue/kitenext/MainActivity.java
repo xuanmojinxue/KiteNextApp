@@ -53,6 +53,11 @@ public final class MainActivity extends Activity {
     private static final String KEY_AUTO_SUB = "auto_sub";
     private static final String KEY_LAST_SYNC = "last_sub_sync_ms";
     private static final String KEY_SKIP_UIDS = "skip_uids";
+    private static final String KEY_APP_PINS = "app_pins_json";
+    private static final String KEY_LAN_PROXY = "lan_proxy_enabled";
+    private static final String KEY_HOTSPOT = "hotspot_enabled";
+    private static final String KEY_KEEP_ALIVE = "keep_alive_enabled";
+    private static final String KEY_BOOT_START = "boot_start_enabled";
     private static final long AUTO_SYNC_INTERVAL_MS = 6L * 60L * 60L * 1000L;
     private static final long AUTO_RULE_INTERVAL_MS = 24L * 60L * 60L * 1000L;
 
@@ -68,6 +73,8 @@ public final class MainActivity extends Activity {
     private String activeNode = null;
     private boolean isAutoNode = true;
     private Set<String> skipUids = new HashSet<>();
+    private java.util.Map<String, String> appPins = new java.util.HashMap<>();
+    private String wifiIp = "";
 
     // Live speed calculation state
     private long prevTx = -1;
@@ -113,6 +120,8 @@ public final class MainActivity extends Activity {
     // Settings widgets
     private TextView ruleStatusMeta;
     private TextView bypassCountMeta;
+    private TextView lanProxyMeta;
+    private Switch bootStartSwitch;
     private TextView[] themeBtns = new TextView[3];
     private final String[] themeKeys = {"system", "light", "dark"};
 
@@ -174,6 +183,7 @@ public final class MainActivity extends Activity {
         th = ThemePalette.resolve(this, prefs.getString(KEY_THEME, "system"));
         currentMode = prefs.getString(KEY_MODE, "rule");
         skipUids = new HashSet<>(prefs.getStringSet(KEY_SKIP_UIDS, new HashSet<>()));
+        appPins = KiteCtl.decodePinsJson(prefs.getString(KEY_APP_PINS, ""));
 
         Window w = getWindow();
         w.setStatusBarColor(th.bg);
@@ -189,8 +199,33 @@ public final class MainActivity extends Activity {
         switchTab(0);
         loadInitialConfigNodes();
         refreshStatus(false);
+        refreshSettingsRuntimeState();
         maybeAutoSyncSub();
         maybeAutoUpdateRules();
+    }
+
+    private void refreshSettingsRuntimeState() {
+        bg.execute(() -> {
+            String ip = KiteCtl.getWifiIp();
+            boolean boot = KiteCtl.isBootAutoStartEnabled();
+            runOnUiThread(() -> {
+                wifiIp = ip;
+                if (lanProxyMeta != null) {
+                    lanProxyMeta.setText(formatLanMeta());
+                }
+                if (bootStartSwitch != null) {
+                    bootStartSwitch.setOnCheckedChangeListener(null);
+                    bootStartSwitch.setChecked(boot);
+                    bootStartSwitch.setOnCheckedChangeListener((b, checked) -> toggleBootStart(checked));
+                }
+            });
+        });
+    }
+
+    private String formatLanMeta() {
+        boolean on = prefs.getBoolean(KEY_LAN_PROXY, false);
+        String addr = wifiIp.isEmpty() ? "未连接 Wi-Fi" : (wifiIp + ":7890");
+        return on ? ("HTTP / SOCKS5 · " + addr + "（点此复制）") : ("端口 7890 · " + addr);
     }
 
     @Override
@@ -609,26 +644,52 @@ public final class MainActivity extends Activity {
         p.setPadding(dp(16), dp(8), dp(16), dp(24));
         sv.addView(p);
 
-        // Section 1: Rules & Bypass
-        addSectionTitle(p, "分流与规则");
+        // Section 1: Rules & Per-App Policy
+        addSectionTitle(p, "分流与专属节点");
         LinearLayout ruleCard = makeCard();
         ruleStatusMeta = addActionRow(ruleCard, "分流规则库 (kite-rules-dat)",
                 formatRuleMeta(), "立即更新", v -> updateRulesNow(true));
         addDivider(ruleCard);
         addSwitchRow(ruleCard, "自动更新规则库 (24h)", RuleUpdater.KEY_AUTO_RULES, true);
         addDivider(ruleCard);
-        bypassCountMeta = addActionRow(ruleCard, "应用绕过白名单",
-                "已绕过 " + skipUids.size() + " 个应用（银行 / 支付 / 游戏直连）",
+        bypassCountMeta = addActionRow(ruleCard, "应用专属节点与绕过",
+                formatAppPolicyMeta(),
                 "管理 ›", v -> showBypassAppsDialog());
         p.addView(ruleCard);
 
-        // Section 2: Automation
-        addSectionTitle(p, "自动化");
-        LinearLayout autoCard = makeCard();
-        addSwitchRow(autoCard, "启动时自动测速选最快", KEY_AUTO_PROBE, true);
-        addDivider(autoCard);
-        addSwitchRow(autoCard, "打开 App 自动同步订阅 (6h)", KEY_AUTO_SUB, false);
-        p.addView(autoCard);
+        // Section 2: Network Sharing (LAN Proxy + Hotspot)
+        addSectionTitle(p, "网络共享");
+        LinearLayout shareCard = makeCard();
+        lanProxyMeta = addActionSwitchRow(shareCard, "局域网代理共享", formatLanMeta(),
+                prefs.getBoolean(KEY_LAN_PROXY, false),
+                checked -> toggleLanProxy(checked),
+                v -> copyLanAddress());
+        addDivider(shareCard);
+        addActionSwitchRow(shareCard, "热点透明共享",
+                "连接手机热点的设备免配代理自动分流（ap0 / wlan1）",
+                prefs.getBoolean(KEY_HOTSPOT, false),
+                checked -> toggleHotspot(checked),
+                null);
+        p.addView(shareCard);
+
+        // Section 3: Keep Alive & Boot Auto-Start
+        addSectionTitle(p, "后台常驻与自启");
+        LinearLayout lifeCard = makeCard();
+        addActionSwitchRow(lifeCard, "保持后台常驻",
+                "开启常驻前台通知，防止系统查杀",
+                prefs.getBoolean(KEY_KEEP_ALIVE, false),
+                checked -> toggleKeepAlive(checked),
+                null);
+        addDivider(lifeCard);
+        bootStartSwitch = addRawSwitchRow(lifeCard, "开机自动启动 (Magisk service.d)",
+                "手机重启后自动拉起 eBPF 透明代理",
+                prefs.getBoolean(KEY_BOOT_START, false),
+                checked -> toggleBootStart(checked));
+        addDivider(lifeCard);
+        addSwitchRow(lifeCard, "启动时自动测速选最快", KEY_AUTO_PROBE, true);
+        addDivider(lifeCard);
+        addSwitchRow(lifeCard, "打开 App 自动同步订阅 (6h)", KEY_AUTO_SUB, false);
+        p.addView(lifeCard);
 
         // Section 3: Appearance
         addSectionTitle(p, "外观主题");
@@ -725,6 +786,138 @@ public final class MainActivity extends Activity {
         return sub;
     }
 
+    private String formatAppPolicyMeta() {
+        return "绕过直连 " + skipUids.size() + " 个 · 专属节点 " + appPins.size() + " 个";
+    }
+
+    private TextView addActionSwitchRow(LinearLayout parent, String title, String subtitle, boolean checked,
+                                        java.util.function.Consumer<Boolean> onToggle, View.OnClickListener rowClick) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(9), 0, dp(9));
+        if (rowClick != null) row.setOnClickListener(rowClick);
+
+        LinearLayout left = new LinearLayout(this);
+        left.setOrientation(LinearLayout.VERTICAL);
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setTextColor(th.text);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        left.addView(t);
+
+        TextView sub = new TextView(this);
+        sub.setText(subtitle);
+        sub.setTextColor(th.muted);
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        sub.setPadding(0, dp(2), 0, 0);
+        left.addView(sub);
+        row.addView(left, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        Switch sw = new Switch(this);
+        sw.setChecked(checked);
+        sw.setOnCheckedChangeListener((b, c) -> onToggle.accept(c));
+        row.addView(sw);
+        parent.addView(row);
+        return sub;
+    }
+
+    private Switch addRawSwitchRow(LinearLayout parent, String title, String subtitle, boolean checked,
+                                   java.util.function.Consumer<Boolean> onToggle) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(9), 0, dp(9));
+
+        LinearLayout left = new LinearLayout(this);
+        left.setOrientation(LinearLayout.VERTICAL);
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setTextColor(th.text);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        left.addView(t);
+
+        TextView sub = new TextView(this);
+        sub.setText(subtitle);
+        sub.setTextColor(th.muted);
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        sub.setPadding(0, dp(2), 0, 0);
+        left.addView(sub);
+        row.addView(left, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        Switch sw = new Switch(this);
+        sw.setChecked(checked);
+        sw.setOnCheckedChangeListener((b, c) -> onToggle.accept(c));
+        row.addView(sw);
+        parent.addView(row);
+        return sw;
+    }
+
+    private void copyLanAddress() {
+        if (wifiIp.isEmpty()) {
+            toast("当前未获取到 Wi-Fi IP");
+            return;
+        }
+        String addr = wifiIp + ":7890";
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) {
+            cm.setPrimaryClip(ClipData.newPlainText("KiteNext LAN Proxy", addr));
+            toast("已复制局域网代理地址: " + addr);
+        }
+    }
+
+    private void toggleLanProxy(boolean enabled) {
+        prefs.edit().putBoolean(KEY_LAN_PROXY, enabled).apply();
+        if (lanProxyMeta != null) lanProxyMeta.setText(formatLanMeta());
+        if (!isRunning) {
+            toast(enabled ? "已开启局域网代理（启动代理后生效）" : "已关闭局域网代理");
+            return;
+        }
+        bg.execute(() -> {
+            boolean ok = KiteCtl.setLanProxySharing(enabled);
+            toast(ok ? (enabled ? "局域网代理已开启 (:7890)" : "局域网代理已关闭") : "切换失败");
+        });
+    }
+
+    private void toggleHotspot(boolean enabled) {
+        prefs.edit().putBoolean(KEY_HOTSPOT, enabled).apply();
+        if (!isRunning) {
+            toast(enabled ? "已开启热点共享（启动代理后生效）" : "已关闭热点共享");
+            return;
+        }
+        bg.execute(() -> {
+            boolean ok = KiteCtl.setHotspotSharing(enabled);
+            toast(ok ? (enabled ? "热点透明共享已开启" : "热点透明共享已关闭") : "热点共享设置失败");
+        });
+    }
+
+    private void toggleKeepAlive(boolean enabled) {
+        prefs.edit().putBoolean(KEY_KEEP_ALIVE, enabled).apply();
+        if (enabled) {
+            if (isRunning) {
+                KiteKeepAliveService.start(this, activeNode == null ? "eBPF 透明代理守护中" : ("当前节点: " + activeNode));
+            }
+            toast("已开启后台常驻通知");
+        } else {
+            KiteKeepAliveService.stop(this);
+            toast("已关闭后台常驻");
+        }
+    }
+
+    private void toggleBootStart(boolean enabled) {
+        prefs.edit().putBoolean(KEY_BOOT_START, enabled).apply();
+        bg.execute(() -> {
+            try {
+                KiteCtl.setBootAutoStart(this, enabled, skipUids);
+                toast(enabled ? "已安装开机自启脚本 (service.d)" : "已移除开机自启脚本");
+            } catch (Exception e) {
+                toast("开机自启设置失败: " + e.getMessage());
+            }
+        });
+    }
+
     private void addSwitchRow(LinearLayout parent, String title, String prefKey, boolean defVal) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -815,9 +1008,19 @@ public final class MainActivity extends Activity {
             try {
                 if (isRunning) {
                     KiteCtl.stopDaemon();
+                    KiteKeepAliveService.stop(this);
                     toast("已停止并卸载 eBPF");
                 } else {
-                    KiteCtl.startDaemon(this, skipUids, currentMode);
+                    KiteCtl.startDaemon(
+                            this,
+                            skipUids,
+                            currentMode,
+                            prefs.getBoolean(KEY_LAN_PROXY, false),
+                            prefs.getBoolean(KEY_HOTSPOT, false),
+                            appPins);
+                    if (prefs.getBoolean(KEY_KEEP_ALIVE, false)) {
+                        KiteKeepAliveService.start(this, "eBPF 透明代理守护中");
+                    }
                     toast("KiteNext 已启动");
                     if (prefs.getBoolean(KEY_AUTO_PROBE, true)) {
                         probeNodes();
@@ -1281,11 +1484,11 @@ public final class MainActivity extends Activity {
                 renderAppCheckList(listBox, list, "");
 
                 new AlertDialog.Builder(this)
-                        .setTitle("应用绕过白名单（勾选直连）")
+                        .setTitle("应用专属节点与绕过（点击配置）")
                         .setView(box)
                         .setPositiveButton("完成", (d, w) -> {
                             if (bypassCountMeta != null) {
-                                bypassCountMeta.setText("已绕过 " + skipUids.size() + " 个应用（重启代理生效）");
+                                bypassCountMeta.setText(formatAppPolicyMeta());
                             }
                         })
                         .show();
@@ -1309,7 +1512,7 @@ public final class MainActivity extends Activity {
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(dp(6), dp(8), dp(6), dp(8));
+            row.setPadding(dp(6), dp(9), dp(6), dp(9));
 
             LinearLayout meta = new LinearLayout(this);
             meta.setOrientation(LinearLayout.VERTICAL);
@@ -1329,17 +1532,84 @@ public final class MainActivity extends Activity {
             meta.addView(sub);
             row.addView(meta, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-            CheckBox cb = new CheckBox(this);
-            String key = String.valueOf(app.uid);
-            cb.setChecked(skipUids.contains(key));
-            cb.setOnCheckedChangeListener((btn, checked) -> {
-                if (checked) skipUids.add(key);
-                else skipUids.remove(key);
-                prefs.edit().putStringSet(KEY_SKIP_UIDS, new HashSet<>(skipUids)).apply();
-            });
-            row.addView(cb);
+            String uidKey = String.valueOf(app.uid);
+            String pinned = appPins.get(app.pkg);
+            boolean bypassed = skipUids.contains(uidKey);
+
+            TextView pill = new TextView(this);
+            if (pinned != null && !pinned.isEmpty()) {
+                pill.setText(pinned);
+                pill.setTextColor(th.blue);
+                pill.setBackground(th.roundRect(th.blueSoft, dp(6), 0, 0));
+            } else if (bypassed) {
+                pill.setText("绕过直连");
+                pill.setTextColor(th.green);
+                pill.setBackground(th.roundRect(th.greenSoft, dp(6), 0, 0));
+            } else {
+                pill.setText("默认分流");
+                pill.setTextColor(th.muted);
+                pill.setBackground(th.roundRect(th.surfaceAlt, dp(6), 0, 0));
+            }
+            pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            pill.setTypeface(Typeface.DEFAULT_BOLD);
+            pill.setPadding(dp(8), dp(4), dp(8), dp(4));
+            row.addView(pill);
+
+            row.setOnClickListener(v -> showSingleAppPolicyPicker(app, container, allApps, query));
             container.addView(row);
         }
+    }
+
+    private void showSingleAppPolicyPicker(AppRow app, LinearLayout container, List<AppRow> allApps, String query) {
+        List<String> labels = new ArrayList<>();
+        labels.add("默认分流（跟随全局规则）");
+        labels.add("绕过代理（内核直连 · 重启生效）");
+        for (NodeRow r : lastNodes) {
+            labels.add("锁定节点：" + r.name);
+        }
+        String[] arr = labels.toArray(new String[0]);
+        new AlertDialog.Builder(this)
+                .setTitle(app.label)
+                .setItems(arr, (d, which) -> {
+                    String uidKey = String.valueOf(app.uid);
+                    if (which == 0) {
+                        skipUids.remove(uidKey);
+                        appPins.remove(app.pkg);
+                        persistAppPolicies();
+                        if (isRunning) bg.execute(() -> KiteCtl.setAppPin(app.pkg, null));
+                        toast(app.label + " 已恢复默认分流");
+                    } else if (which == 1) {
+                        skipUids.add(uidKey);
+                        appPins.remove(app.pkg);
+                        persistAppPolicies();
+                        if (isRunning) bg.execute(() -> KiteCtl.setAppPin(app.pkg, null));
+                        toast(app.label + " 已设为绕过直连");
+                    } else {
+                        String nodeName = lastNodes.get(which - 2).name;
+                        skipUids.remove(uidKey);
+                        appPins.put(app.pkg, nodeName);
+                        persistAppPolicies();
+                        if (isRunning) {
+                            bg.execute(() -> {
+                                boolean ok = KiteCtl.setAppPin(app.pkg, nodeName);
+                                toast(ok ? (app.label + " 已即时锁定到 " + nodeName) : "锁定失败");
+                            });
+                        } else {
+                            toast(app.label + " 已锁定到 " + nodeName + "（启动后生效）");
+                        }
+                    }
+                    renderAppCheckList(container, allApps, query);
+                    if (bypassCountMeta != null) bypassCountMeta.setText(formatAppPolicyMeta());
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void persistAppPolicies() {
+        prefs.edit()
+                .putStringSet(KEY_SKIP_UIDS, new HashSet<>(skipUids))
+                .putString(KEY_APP_PINS, KiteCtl.encodePinsJson(appPins))
+                .apply();
     }
 
     private void showLogsDialog() {

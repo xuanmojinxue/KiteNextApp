@@ -34,11 +34,18 @@ public final class KiteTileService extends TileService {
             try {
                 if (isRunning()) {
                     KiteCtl.stopDaemon();
+                    KiteKeepAliveService.stop(this);
                 } else {
                     SharedPreferences prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE);
                     Set<String> skips = prefs.getStringSet("skip_uids", new HashSet<>());
                     String mode = prefs.getString("routing_mode", "rule");
-                    KiteCtl.startDaemon(this, skips, mode);
+                    boolean lan = prefs.getBoolean("lan_proxy_enabled", false);
+                    boolean hotspot = prefs.getBoolean("hotspot_enabled", false);
+                    java.util.Map<String, String> pins = KiteCtl.decodePinsJson(prefs.getString("app_pins_json", ""));
+                    KiteCtl.startDaemon(this, skips, mode, lan, hotspot, pins);
+                    if (prefs.getBoolean("keep_alive_enabled", false)) {
+                        KiteKeepAliveService.start(this, "eBPF 透明代理守护中");
+                    }
                 }
             } catch (Exception ignored) {
             }

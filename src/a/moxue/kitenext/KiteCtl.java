@@ -15,7 +15,9 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -35,6 +37,7 @@ public final class KiteCtl {
     public static final String SOCK_PATH = BASE_DIR + "/run/ctl.sock";
     public static final String ABSTRACT_SOCK = "kitenext_ctl";
     public static final String RULES_DIR = BASE_DIR + "/rules";
+    public static final String BOOT_SCRIPT = "/data/adb/service.d/99-kitenext.sh";
 
     private KiteCtl() {}
 
@@ -109,7 +112,8 @@ public final class KiteCtl {
         execSu(cmd);
     }
 
-    public static void startDaemon(Context ctx, Set<String> skipUids, String mode) throws Exception {
+    public static void startDaemon(Context ctx, Set<String> skipUids, String mode,
+                                   boolean lanProxy, boolean hotspot, Map<String, String> appPins) throws Exception {
         installAssets(ctx);
         int selfUid = ctx.getApplicationInfo().uid;
         StringBuilder skipArgs = new StringBuilder();
@@ -131,11 +135,156 @@ public final class KiteCtl {
         if (mode != null && !"rule".equals(mode)) {
             sendCommand("{\"cmd\":\"set_mode\",\"mode\":\"" + mode + "\"}");
         }
+        if (lanProxy) {
+            sendCommand("{\"cmd\":\"set_lan_proxy\",\"enabled\":true}");
+        }
+        if (hotspot) {
+            setHotspotSharing(true);
+        }
+        if (appPins != null) {
+            for (Map.Entry<String, String> e : appPins.entrySet()) {
+                setAppPin(e.getKey(), e.getValue());
+            }
+        }
+    }
+
+    public static void startDaemon(Context ctx, Set<String> skipUids, String mode) throws Exception {
+        startDaemon(ctx, skipUids, mode, false, false, null);
     }
 
     public static void stopDaemon() throws Exception {
+        try {
+            applyHotspotIptables(false);
+        } catch (Exception ignored) {
+        }
         execSu("if [ -f " + PID_PATH + " ]; then kill -TERM $(cat " + PID_PATH
                 + ") 2>/dev/null || true; rm -f " + PID_PATH + "; fi; sleep 0.4");
+    }
+
+    public static boolean setAppPin(String pkg, String nodeName) {
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("cmd", "set_app_pin");
+            payload.put("pkg", pkg);
+            payload.put("node", (nodeName == null || nodeName.isEmpty()) ? JSONObject.NULL : nodeName);
+            JSONObject resp = sendCommand(payload.toString());
+            return resp != null && resp.optBoolean("ok", false);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    public static boolean setLanProxySharing(boolean enabled) {
+        JSONObject resp = sendCommand("{\"cmd\":\"set_lan_proxy\",\"enabled\":" + enabled + "}");
+        return resp != null && resp.optBoolean("ok", false);
+    }
+
+    public static boolean setHotspotSharing(boolean enabled) {
+        try {
+            applyHotspotIptables(enabled);
+        } catch (Exception ignored) {
+        }
+        JSONObject resp = sendCommand("{\"cmd\":\"set_hotspot\",\"enabled\":" + enabled + "}");
+        return resp != null && resp.optBoolean("ok", false);
+    }
+
+    /** Cleanly install or remove targeted hotspot TCP REDIRECT iptables chain. */
+    public static void applyHotspotIptables(boolean enable) throws Exception {
+        String cleanup =
+                "for iface in ap0 wlan1 swlan0 softap0 wlan2; do "
+                + "iptables -t nat -D PREROUTING -i $iface -p tcp -j KITENEXT_AP 2>/dev/null || true; "
+                + "done; "
+                + "iptables -t nat -F KITENEXT_AP 2>/dev/null || true; "
+                + "iptables -t nat -X KITENEXT_AP 2>/dev/null || true";
+        if (!enable) {
+            execSu(cleanup);
+            return;
+        }
+        String setup = cleanup + "; "
+                + "iptables -t nat -N KITENEXT_AP 2>/dev/null || true; "
+                + "for net in 127.0.0.0/8 10.0.0.0/8 100.64.0.0/10 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4; do "
+                + "iptables -t nat -A KITENEXT_AP -d $net -j RETURN; "
+                + "done; "
+                + "iptables -t nat -A KITENEXT_AP -p tcp -j REDIRECT --to-ports 12348; "
+                + "for iface in ap0 wlan1 swlan0 softap0 wlan2; do "
+                + "if ip link show $iface >/dev/null 2>&1; then "
+                + "iptables -t nat -I PREROUTING 1 -i $iface -p tcp -j KITENEXT_AP; "
+                + "fi; "
+                + "done";
+        execSu(setup);
+    }
+
+    public static String getWifiIp() {
+        try {
+            String out = execSu("ip -4 addr show wlan0 2>/dev/null | sed -n 's/.*inet \\([0-9.]*\\)\\/.*/\\1/p' | head -n 1");
+            return out.trim();
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    public static void setBootAutoStart(Context ctx, boolean enable, Set<String> skipUids) throws Exception {
+        if (!enable) {
+            execSu("rm -f " + BOOT_SCRIPT);
+            return;
+        }
+        installAssets(ctx);
+        int selfUid = ctx.getApplicationInfo().uid;
+        StringBuilder skipArgs = new StringBuilder();
+        skipArgs.append(" --skip-uid ").append(selfUid);
+        if (skipUids != null) {
+            for (String u : skipUids) {
+                if (u.matches("\\d+") && !u.equals(String.valueOf(selfUid))) {
+                    skipArgs.append(" --skip-uid ").append(u);
+                }
+            }
+        }
+        String script = "#!/system/bin/sh\n"
+                + "until [ \"$(getprop sys.boot_completed)\" = \"1\" ]; do sleep 2; done\n"
+                + "sleep 3\n"
+                + "[ -x " + BIN_PATH + " ] || exit 0\n"
+                + "[ -f " + CFG_PATH + " ] || exit 0\n"
+                + "nohup " + BIN_PATH + " m1-test --bpf " + BPF_PATH
+                + " --config " + CFG_PATH + skipArgs
+                + " >" + LOG_PATH + " 2>&1 </dev/null & echo $! > " + PID_PATH + "\n";
+        String safe = script.replace("'", "'\\''");
+        execSu("mkdir -p /data/adb/service.d && printf '%s' '" + safe + "' > " + BOOT_SCRIPT
+                + " && chmod 755 " + BOOT_SCRIPT);
+    }
+
+    public static boolean isBootAutoStartEnabled() {
+        try {
+            return "1".equals(execSu("[ -x " + BOOT_SCRIPT + " ] && echo 1 || echo 0").trim());
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    public static Map<String, String> decodePinsJson(String raw) {
+        Map<String, String> map = new java.util.HashMap<>();
+        if (raw == null || raw.isEmpty()) return map;
+        try {
+            JSONObject obj = new JSONObject(raw);
+            Iterator<String> keys = obj.keys();
+            while (keys.hasNext()) {
+                String k = keys.next();
+                String v = obj.optString(k, "");
+                if (!v.isEmpty()) map.put(k, v);
+            }
+        } catch (Exception ignored) {
+        }
+        return map;
+    }
+
+    public static String encodePinsJson(Map<String, String> map) {
+        JSONObject obj = new JSONObject();
+        for (Map.Entry<String, String> e : map.entrySet()) {
+            try {
+                obj.put(e.getKey(), e.getValue());
+            } catch (Exception ignored) {
+            }
+        }
+        return obj.toString();
     }
 
     /** Trigger a live zero-downtime hot reload of PolicySnapshot + DomainRules from kite.toml. */
