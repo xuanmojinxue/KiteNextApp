@@ -9,3 +9,5 @@ assets/cn_cidrs.txt
 *.keystore
 *.jks
 *.apk
+__pycache__/
+*.pyc
