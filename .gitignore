@@ -5,6 +5,7 @@ assets/kite-next
 assets/kite-ebpf
 assets/cn_direct.txt
 assets/proxy_domains.txt
+assets/cn_cidrs.txt
 *.keystore
 *.jks
 *.apk

@@ -103,8 +103,10 @@ public final class RuleUpdater {
                 .putString(KEY_RULE_SHA, remoteSha)
                 .putLong(KEY_RULE_UPDATED, System.currentTimeMillis())
                 .apply();
+        boolean reloaded = KiteCtl.hotReloadFromDisk();
         return new UpdateResult(true, direct.size(), proxy.size(),
-                "已更新规则库：直连 " + direct.size() + " / 代理 " + proxy.size());
+                "已更新规则库：直连 " + direct.size() + " / 代理 " + proxy.size()
+                        + (reloaded ? "（已热重载）" : ""));
     }
 
     private static void writeList(File out, String header, TreeSet<String> items) throws Exception {
