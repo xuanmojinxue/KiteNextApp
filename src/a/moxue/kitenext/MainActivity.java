@@ -1049,12 +1049,21 @@ public final class MainActivity extends Activity {
         File c = getCacheDir();
         copyAsset("kite-next", new File(c, "kite-next"));
         copyAsset("kite-ebpf", new File(c, "kite-ebpf"));
-        String cmd = "mkdir -p " + BASE_DIR + "/bin " + BASE_DIR + "/run && "
+        copyAsset("cn_direct.txt", new File(c, "cn_direct.txt"));
+        copyAsset("proxy_domains.txt", new File(c, "proxy_domains.txt"));
+        String cmd = "mkdir -p " + BASE_DIR + "/bin " + BASE_DIR + "/run " + BASE_DIR + "/rules && "
                 + "cp " + new File(c, "kite-next").getAbsolutePath() + " " + BIN_PATH + " && "
                 + "cp " + new File(c, "kite-ebpf").getAbsolutePath() + " " + BPF_PATH + " && "
-                + "chmod 755 " + BIN_PATH + " && chmod 644 " + BPF_PATH + " && "
+                + "cp " + new File(c, "cn_direct.txt").getAbsolutePath() + " " + BASE_DIR + "/rules/cn_direct.txt && "
+                + "cp " + new File(c, "proxy_domains.txt").getAbsolutePath() + " " + BASE_DIR + "/rules/proxy_domains.txt && "
+                + "chmod 755 " + BIN_PATH + " && chmod 644 " + BPF_PATH + " "
+                + BASE_DIR + "/rules/cn_direct.txt " + BASE_DIR + "/rules/proxy_domains.txt && "
                 + "if [ ! -f " + CFG_PATH + " ]; then "
-                + "printf '[listen]\\ntcp_port = 12346\\n[policy]\\ndirect_cn_defaults = true\\n[control]\\nuds_path = \"" + SOCK_PATH + "\"\\nallowed_uids = [" + getApplicationInfo().uid + "]\\n' > " + CFG_PATH + " && chmod 600 " + CFG_PATH + "; "
+                + "printf '[listen]\\ntcp_port = 12346\\n[policy]\\ndirect_cn_defaults = true\\n"
+                + "direct_domains_file = \"" + BASE_DIR + "/rules/cn_direct.txt\"\\n"
+                + "proxy_domains_file = \"" + BASE_DIR + "/rules/proxy_domains.txt\"\\n"
+                + "[control]\\nuds_path = \"" + SOCK_PATH + "\"\\nallowed_uids = [" + getApplicationInfo().uid + "]\\n' > "
+                + CFG_PATH + " && chmod 600 " + CFG_PATH + "; "
                 + "fi";
         execSu(cmd);
     }

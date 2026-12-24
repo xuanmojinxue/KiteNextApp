@@ -3,6 +3,8 @@ dist/
 private/
 assets/kite-next
 assets/kite-ebpf
+assets/cn_direct.txt
+assets/proxy_domains.txt
 *.keystore
 *.jks
 *.apk
