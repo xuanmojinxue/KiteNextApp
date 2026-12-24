@@ -1,6 +1,9 @@
 package a.moxue.kitenext;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
@@ -124,7 +127,11 @@ public final class MainActivity extends Activity {
     private TextView metricPort;
 
     // Nodes widgets
-    private EditText subInput;
+    private TextView subSummaryTitle;
+    private TextView subSummaryMeta;
+    private TextView[] nodeFilterBtns = new TextView[3];
+    private final String[] nodeFilterKeys = {"all", "reality", "hy2"};
+    private String nodeFilter = "all";
     private LinearLayout nodeListContainer;
     private TextView nodesHint;
     private List<NodeRow> lastNodes = new ArrayList<>();
@@ -506,38 +513,57 @@ public final class MainActivity extends Activity {
         p.setPadding(dp(16), dp(8), dp(16), dp(24));
         sv.addView(p);
 
+        // Compact Subscription Summary Card (replaces raw inline EditText)
         LinearLayout subCard = new LinearLayout(this);
         subCard.setOrientation(LinearLayout.VERTICAL);
         subCard.setPadding(dp(14), dp(14), dp(14), dp(14));
         subCard.setBackground(roundRect(SURFACE, dp(14), dp(1), BORDER));
 
-        TextView lbl = new TextView(this);
-        lbl.setText("订阅地址 (HTTPS · Hysteria2)");
-        lbl.setTextColor(MUTED);
-        lbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        subCard.addView(lbl);
+        LinearLayout subTop = new LinearLayout(this);
+        subTop.setOrientation(LinearLayout.HORIZONTAL);
+        subTop.setGravity(Gravity.CENTER_VERTICAL);
 
-        subInput = new EditText(this);
-        subInput.setHint("https://example.com/sub");
-        subInput.setHintTextColor(MUTED);
-        subInput.setTextColor(TEXT);
-        subInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        subInput.setSingleLine(true);
-        subInput.setInputType(InputType.TYPE_TEXT_VARIATION_URI);
-        subInput.setText(prefs.getString(KEY_SUB_URL, ""));
-        subCard.addView(subInput);
+        LinearLayout subText = new LinearLayout(this);
+        subText.setOrientation(LinearLayout.VERTICAL);
+        subSummaryTitle = new TextView(this);
+        subSummaryTitle.setTextColor(TEXT);
+        subSummaryTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        subSummaryTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        subText.addView(subSummaryTitle);
+
+        subSummaryMeta = new TextView(this);
+        subSummaryMeta.setTextColor(MUTED);
+        subSummaryMeta.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        subSummaryMeta.setPadding(0, dp(3), 0, 0);
+        subText.addView(subSummaryMeta);
+        subTop.addView(subText, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button editSubBtn = makeBtn("编辑", SURFACE_ALT, TEXT, true);
+        editSubBtn.setPadding(dp(14), dp(6), dp(14), dp(6));
+        editSubBtn.setOnClickListener(v -> showSubDialog());
+        subTop.addView(editSubBtn, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(34)));
+        subCard.addView(subTop);
 
         LinearLayout btns = new LinearLayout(this);
         btns.setOrientation(LinearLayout.HORIZONTAL);
-        btns.setPadding(0, dp(8), 0, 0);
-        Button syncBtn = makeBtn("同步订阅", BLUE, Color.WHITE, false);
-        Button probeBtn = makeBtn("并发测速", SURFACE_ALT, TEXT, true);
-        syncBtn.setOnClickListener(v -> syncSub());
+        btns.setPadding(0, dp(12), 0, 0);
+        Button syncBtn = makeBtn("更新订阅", BLUE, Color.WHITE, false);
+        Button probeBtn = makeBtn("一键测速", SURFACE_ALT, TEXT, true);
+        syncBtn.setOnClickListener(v -> {
+            String saved = prefs.getString(KEY_SUB_URL, "").trim();
+            if (saved.startsWith("https://")) {
+                syncSubUrl(saved, true);
+            } else {
+                showSubDialog();
+            }
+        });
         probeBtn.setOnClickListener(v -> probeNodes());
         btns.addView(syncBtn, weightLp(0, dp(6)));
         btns.addView(probeBtn, weightLp(dp(6), 0));
         subCard.addView(btns);
         p.addView(subCard);
+        refreshSubSummary();
 
         // Automation toggles card
         LinearLayout optCard = new LinearLayout(this);
@@ -548,14 +574,41 @@ public final class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         optLp.topMargin = dp(10);
         addSwitchRow(optCard, "启动时自动测速选最快", KEY_AUTO_PROBE, true);
-        addSwitchRow(optCard, "定期自动同步订阅", KEY_AUTO_SUB, false);
+        addSwitchRow(optCard, "定期自动同步订阅 (6h)", KEY_AUTO_SUB, false);
         p.addView(optCard, optLp);
 
+        // Protocol Filter Bar (All / Reality / Hy2)
+        LinearLayout filterBar = new LinearLayout(this);
+        filterBar.setOrientation(LinearLayout.HORIZONTAL);
+        filterBar.setPadding(dp(4), dp(4), dp(4), dp(4));
+        filterBar.setBackground(roundRect(SURFACE_ALT, dp(10), dp(1), BORDER));
+        LinearLayout.LayoutParams fbLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        fbLp.topMargin = dp(12);
+        String[] flabels = {"全部节点", "VLESS Reality", "Hysteria2"};
+        for (int i = 0; i < 3; i++) {
+            final String fk = nodeFilterKeys[i];
+            TextView tv = new TextView(this);
+            tv.setText(flabels[i]);
+            tv.setGravity(Gravity.CENTER);
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            tv.setPadding(0, dp(7), 0, dp(7));
+            tv.setOnClickListener(v -> {
+                nodeFilter = fk;
+                updateNodeFilterButtons();
+                renderNodes();
+            });
+            nodeFilterBtns[i] = tv;
+            filterBar.addView(tv, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        p.addView(filterBar, fbLp);
+        updateNodeFilterButtons();
+
         nodesHint = new TextView(this);
-        nodesHint.setText("节点列表（同步后点击并发测速，点击卡片实时切换）");
+        nodesHint.setText("点击「更新订阅」或「编辑」添加订阅地址");
         nodesHint.setTextColor(MUTED);
         nodesHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        nodesHint.setPadding(dp(4), dp(14), dp(4), dp(8));
+        nodesHint.setPadding(dp(4), dp(12), dp(4), dp(8));
         p.addView(nodesHint);
 
         nodeListContainer = new LinearLayout(this);
@@ -563,6 +616,114 @@ public final class MainActivity extends Activity {
         p.addView(nodeListContainer);
 
         return sv;
+    }
+
+    private void refreshSubSummary() {
+        if (subSummaryTitle == null || subSummaryMeta == null) return;
+        String url = prefs.getString(KEY_SUB_URL, "").trim();
+        if (url.isEmpty()) {
+            subSummaryTitle.setText("尚未添加订阅");
+            subSummaryMeta.setText("点击右侧「编辑」或自动从剪贴板导入");
+            return;
+        }
+        String host = url.replaceFirst("^https://", "").split("/")[0];
+        subSummaryTitle.setText("订阅 · " + host);
+        long last = prefs.getLong(KEY_LAST_SYNC, 0L);
+        String timeStr = last == 0L ? "尚未同步" : ("更新于 " + formatRelativeTime(last));
+        String cntStr = lastNodes.isEmpty() ? "" : (lastNodes.size() + " 个节点 · ");
+        subSummaryMeta.setText(cntStr + timeStr);
+    }
+
+    private String formatRelativeTime(long tsMs) {
+        long diffSec = Math.max(0, (System.currentTimeMillis() - tsMs) / 1000);
+        if (diffSec < 60) return "刚刚";
+        if (diffSec < 3600) return (diffSec / 60) + " 分钟前";
+        if (diffSec < 86400) return (diffSec / 3600) + " 小时前";
+        return (diffSec / 86400) + " 天前";
+    }
+
+    private void updateNodeFilterButtons() {
+        for (int i = 0; i < 3; i++) {
+            boolean active = nodeFilterKeys[i].equals(nodeFilter);
+            nodeFilterBtns[i].setTextColor(active ? BLUE : MUTED);
+            nodeFilterBtns[i].setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            nodeFilterBtns[i].setBackground(active ? roundRect(SURFACE, dp(8), dp(1), BORDER) : null);
+        }
+    }
+
+    private String readClipboardHttpsUrl() {
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm == null || !cm.hasPrimaryClip()) return null;
+            ClipData clip = cm.getPrimaryClip();
+            if (clip == null || clip.getItemCount() == 0) return null;
+            CharSequence text = clip.getItemAt(0).coerceToText(this);
+            if (text == null) return null;
+            String s = text.toString().trim();
+            return s.startsWith("https://") ? s : null;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private void showSubDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(14), dp(20), dp(4));
+
+        EditText input = new EditText(this);
+        input.setHint("粘贴 https:// 订阅链接");
+        input.setHintTextColor(MUTED);
+        input.setTextColor(TEXT);
+        input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        input.setSingleLine(false);
+        input.setMaxLines(3);
+        input.setInputType(InputType.TYPE_TEXT_VARIATION_URI);
+        input.setPadding(dp(12), dp(10), dp(12), dp(10));
+        input.setBackground(roundRect(SURFACE_ALT, dp(10), dp(1), BORDER));
+
+        String existing = prefs.getString(KEY_SUB_URL, "").trim();
+        String clipUrl = readClipboardHttpsUrl();
+        if (!existing.isEmpty()) {
+            input.setText(existing);
+        } else if (clipUrl != null) {
+            input.setText(clipUrl);
+            toast("已自动填入剪贴板中的订阅链接");
+        }
+        box.addView(input);
+
+        LinearLayout tools = new LinearLayout(this);
+        tools.setOrientation(LinearLayout.HORIZONTAL);
+        tools.setPadding(0, dp(10), 0, 0);
+        Button pasteBtn = makeBtn("从剪贴板粘贴", SURFACE_ALT, BLUE, true);
+        Button clearBtn = makeBtn("清空", SURFACE_ALT, MUTED, true);
+        pasteBtn.setOnClickListener(v -> {
+            String u = readClipboardHttpsUrl();
+            if (u != null) {
+                input.setText(u);
+                input.setSelection(u.length());
+            } else {
+                toast("剪贴板中没有 https:// 链接");
+            }
+        });
+        clearBtn.setOnClickListener(v -> input.setText(""));
+        tools.addView(pasteBtn, weightLp(0, dp(6)));
+        tools.addView(clearBtn, weightLp(dp(6), 0));
+        box.addView(tools);
+
+        new AlertDialog.Builder(this)
+                .setTitle("管理订阅")
+                .setView(box)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("保存并同步", (d, w) -> {
+                    String u = input.getText().toString().trim();
+                    if (!u.startsWith("https://")) {
+                        toast("请输入有效的 https:// 订阅地址");
+                        return;
+                    }
+                    syncSubUrl(u, true);
+                })
+                .show();
     }
 
     private void addSwitchRow(LinearLayout parent, String title, String prefKey, boolean defVal) {
@@ -738,25 +899,29 @@ public final class MainActivity extends Activity {
         if (!url.startsWith("https://")) return;
         long last = prefs.getLong(KEY_LAST_SYNC, 0L);
         if (System.currentTimeMillis() - last < AUTO_SYNC_INTERVAL_MS) return;
-        syncSub();
+        syncSubUrl(url, false);
     }
 
-    private void syncSub() {
-        String url = subInput.getText().toString().trim();
+    private void syncSubUrl(String url, boolean autoProbeAfter) {
         prefs.edit().putString(KEY_SUB_URL, url).apply();
-        if (!url.startsWith("https://")) {
-            toast("请输入 https:// 订阅地址");
-            return;
-        }
-        nodesHint.setText("正在拉取订阅...");
+        runOnUiThread(() -> {
+            refreshSubSummary();
+            nodesHint.setText("正在拉取订阅...");
+        });
         bg.execute(() -> {
             try {
                 installAssets();
                 String safe = url.replace("'", "'\\''");
                 String out = execSu(BIN_PATH + " sync-sub --url '" + safe + "' --out " + CFG_PATH + " 2>&1");
                 prefs.edit().putLong(KEY_LAST_SYNC, System.currentTimeMillis()).apply();
-                runOnUiThread(() -> nodesHint.setText(out));
+                runOnUiThread(() -> {
+                    nodesHint.setText(out);
+                    refreshSubSummary();
+                });
                 toast("同步完成");
+                if (autoProbeAfter) {
+                    probeNodes();
+                }
             } catch (Exception e) {
                 runOnUiThread(() -> nodesHint.setText("同步失败: " + e.getMessage()));
             }
@@ -773,10 +938,10 @@ public final class MainActivity extends Activity {
                 for (String line : out.split("\n")) {
                     String t = line.trim();
                     if (t.isEmpty()) continue;
-                    String[] parts = t.split("\\s+");
-                    if (parts.length >= 2) {
-                        String name = parts[0];
-                        String lat = parts[1];
+                    int lastSpace = t.lastIndexOf(' ');
+                    if (lastSpace > 0) {
+                        String name = t.substring(0, lastSpace).trim();
+                        String lat = t.substring(lastSpace + 1).trim();
                         boolean ok = lat.endsWith("ms");
                         int ms = 9999;
                         if (ok) {
@@ -790,6 +955,7 @@ public final class MainActivity extends Activity {
                 }
                 runOnUiThread(() -> {
                     lastNodes = rows;
+                    refreshSubSummary();
                     renderNodes();
                     if (!rows.isEmpty() && rows.get(0).ok && activeNode == null) {
                         metricNode.setText(rows.get(0).name);
@@ -805,12 +971,18 @@ public final class MainActivity extends Activity {
 
     private void renderNodes() {
         nodeListContainer.removeAllViews();
+        int shown = 0;
         for (int i = 0; i < lastNodes.size(); i++) {
             NodeRow row = lastNodes.get(i);
+            boolean isHy2 = row.name.toLowerCase(Locale.ROOT).contains("hy2");
+            if ("reality".equals(nodeFilter) && isHy2) continue;
+            if ("hy2".equals(nodeFilter) && !isHy2) continue;
+            shown++;
+
             LinearLayout card = new LinearLayout(this);
             card.setOrientation(LinearLayout.HORIZONTAL);
             card.setGravity(Gravity.CENTER_VERTICAL);
-            card.setPadding(dp(14), dp(14), dp(14), dp(14));
+            card.setPadding(dp(14), dp(13), dp(14), dp(13));
             boolean isBest = i == 0 && row.ok;
             boolean isActive = activeNode != null && activeNode.equals(row.name);
             card.setBackground(roundRect(
@@ -829,11 +1001,26 @@ public final class MainActivity extends Activity {
             name.setTypeface(Typeface.DEFAULT_BOLD);
             info.addView(name);
 
+            LinearLayout metaRow = new LinearLayout(this);
+            metaRow.setOrientation(LinearLayout.HORIZONTAL);
+            metaRow.setGravity(Gravity.CENTER_VERTICAL);
+            metaRow.setPadding(0, dp(4), 0, 0);
+
+            TextView protoPill = new TextView(this);
+            protoPill.setText(isHy2 ? "HY2" : "REALITY");
+            protoPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9);
+            protoPill.setTypeface(Typeface.DEFAULT_BOLD);
+            protoPill.setTextColor(isHy2 ? YELLOW : BLUE);
+            protoPill.setPadding(dp(6), dp(2), dp(6), dp(2));
+            protoPill.setBackground(roundRect(isHy2 ? (isDark ? 0xFF33270F : 0xFFFEF3C7) : BLUE_SOFT, dp(4), 0, 0));
+            metaRow.addView(protoPill);
+
             TextView proto = new TextView(this);
-            proto.setText(isActive ? "当前使用 · 点击切换" : "Hysteria2 · 点击切换");
+            proto.setText(isActive ? "  当前使用" : "  点击切换");
             proto.setTextColor(isActive ? GREEN : MUTED);
             proto.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-            info.addView(proto);
+            metaRow.addView(proto);
+            info.addView(metaRow);
             card.addView(info, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
             TextView badge = new TextView(this);
@@ -847,6 +1034,15 @@ public final class MainActivity extends Activity {
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
             lp.bottomMargin = dp(8);
             nodeListContainer.addView(card, lp);
+        }
+        if (shown == 0) {
+            TextView empty = new TextView(this);
+            empty.setText(lastNodes.isEmpty() ? "暂无节点，点击上方「编辑」粘贴订阅链接" : "该协议筛选下暂无节点");
+            empty.setTextColor(MUTED);
+            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            empty.setGravity(Gravity.CENTER);
+            empty.setPadding(0, dp(28), 0, dp(28));
+            nodeListContainer.addView(empty);
         }
     }
 
