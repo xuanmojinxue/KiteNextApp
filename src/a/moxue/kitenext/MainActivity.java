@@ -1332,13 +1332,29 @@ public final class MainActivity extends Activity {
                 List<String> names = KiteCtl.readNodeNamesFromConfig();
                 List<NodeRow> fresh = new ArrayList<>();
                 for (String n : names) fresh.add(new NodeRow(n, "未测速", true, 9999));
+                boolean restarted = false;
+                if (isRunning) {
+                    try {
+                        KiteCtl.startDaemon(
+                                this,
+                                skipUids,
+                                currentMode,
+                                prefs.getBoolean(KEY_LAN_PROXY, false),
+                                prefs.getBoolean(KEY_HOTSPOT, false),
+                                appPins);
+                        restarted = true;
+                    } catch (Exception restartErr) {
+                        toast("节点已保存，但热重启失败: " + restartErr.getMessage());
+                    }
+                }
+                boolean finalRestarted = restarted;
                 runOnUiThread(() -> {
                     if (!fresh.isEmpty()) lastNodes = fresh;
-                    nodesHint.setText(out);
+                    nodesHint.setText(out + (finalRestarted ? "（已热重启加载新节点）" : ""));
                     refreshSubSummary();
                     renderNodes();
                 });
-                toast("同步完成（" + names.size() + " 个节点）");
+                toast("同步完成（" + names.size() + " 个节点" + (finalRestarted ? "，已生效" : "") + "）");
                 if (autoProbeAfter) probeNodes();
             } catch (Exception e) {
                 runOnUiThread(() -> nodesHint.setText("同步失败: " + e.getMessage()));
@@ -1351,7 +1367,9 @@ public final class MainActivity extends Activity {
         runOnUiThread(() -> nodesHint.setText("正在并发测速..."));
         bg.execute(() -> {
             try {
-                KiteCtl.installAssets(this);
+                if (!"1".equals(KiteCtl.execSu("[ -x " + KiteCtl.BIN_PATH + " ] && echo 1 || echo 0").trim())) {
+                    KiteCtl.installAssets(this);
+                }
                 String out = KiteCtl.execSu(KiteCtl.BIN_PATH + " probe-nodes --config " + KiteCtl.CFG_PATH + " --timeout 6 2>&1");
                 List<NodeRow> rows = new ArrayList<>();
                 for (String line : out.split("\n")) {
