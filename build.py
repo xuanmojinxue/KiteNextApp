@@ -2,17 +2,20 @@
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
 import zipfile
 from pathlib import Path
-import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parent
-KITE_NEXT = Path("/home/xuanmojinxue/KiteNext")
+KITE_NEXT = Path(os.environ.get("KITE_NEXT_DIR", str(ROOT.parent / "KiteNext")))
 SDK = Path(os.environ.get("ANDROID_HOME", str(Path.home() / "Android/Sdk")))
-JAVA = Path("/etc/profiles/per-user/xuanmojinxue/bin")
+_javac = shutil.which("javac")
+JAVA = Path(os.environ["JAVA_BIN"]) if "JAVA_BIN" in os.environ else (
+    Path(_javac).resolve().parent if _javac else Path("/usr/bin")
+)
 TOOLS = SDK / "build-tools/34.0.0"
 JAR = SDK / "platforms/android-34/android.jar"
 BUILD = ROOT / ".build"
@@ -97,9 +100,11 @@ with zipfile.ZipFile(unsigned, "a") as z:
 aligned = BUILD / "aligned.apk"
 run(TOOLS / "zipalign", "-p", "-f", "4", unsigned, aligned)
 
-version = ET.parse(ROOT / "AndroidManifest.xml").getroot().get(
-    "{http://schemas.android.com/apk/res/android}versionName"
-)
+manifest_text = (ROOT / "AndroidManifest.xml").read_text(encoding="utf8")
+match = re.search(r'android:versionName\s*=\s*"([^"]+)"', manifest_text)
+if not match:
+    raise RuntimeError("android:versionName not found in AndroidManifest.xml")
+version = match.group(1)
 apk = DIST / f"KiteNext-v{version}.apk"
 run(
     JAVA / "java", "-jar", TOOLS / "lib/apksigner.jar", "sign",
