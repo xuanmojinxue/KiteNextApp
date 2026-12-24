@@ -19,6 +19,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Shared control-plane & daemon lifecycle helper.
@@ -95,12 +96,14 @@ public final class KiteCtl {
 
         int uid = ctx.getApplicationInfo().uid;
         String cmd = "mkdir -p " + BASE_DIR + "/bin " + BASE_DIR + "/run " + RULES_DIR + " && "
-                + "cp " + new File(c, "kite-next").getAbsolutePath() + " " + BIN_PATH + " && "
-                + "cp " + new File(c, "kite-ebpf").getAbsolutePath() + " " + BPF_PATH + " && "
+                + "cp " + new File(c, "kite-next").getAbsolutePath() + " " + BIN_PATH + ".tmp && "
+                + "chmod 755 " + BIN_PATH + ".tmp && mv -f " + BIN_PATH + ".tmp " + BIN_PATH + " && "
+                + "cp " + new File(c, "kite-ebpf").getAbsolutePath() + " " + BPF_PATH + ".tmp && "
+                + "chmod 644 " + BPF_PATH + ".tmp && mv -f " + BPF_PATH + ".tmp " + BPF_PATH + " && "
                 + "if [ ! -f " + RULES_DIR + "/cn_direct.txt ]; then cp " + new File(c, "cn_direct.txt").getAbsolutePath() + " " + RULES_DIR + "/cn_direct.txt; fi && "
                 + "if [ ! -f " + RULES_DIR + "/proxy_domains.txt ]; then cp " + new File(c, "proxy_domains.txt").getAbsolutePath() + " " + RULES_DIR + "/proxy_domains.txt; fi && "
                 + "if [ ! -f " + RULES_DIR + "/cn_cidrs.txt ]; then cp " + new File(c, "cn_cidrs.txt").getAbsolutePath() + " " + RULES_DIR + "/cn_cidrs.txt; fi && "
-                + "chmod 755 " + BIN_PATH + " && chmod 644 " + BPF_PATH + " " + RULES_DIR + "/*.txt && "
+                + "chmod 644 " + RULES_DIR + "/*.txt && "
                 + "if [ ! -f " + CFG_PATH + " ]; then "
                 + "printf '[listen]\\ntcp_port = 12346\\n[policy]\\ndirect_cn_defaults = true\\n"
                 + "direct_domains_file = \"" + RULES_DIR + "/cn_direct.txt\"\\n"
@@ -109,7 +112,7 @@ public final class KiteCtl {
                 + "[control]\\nuds_path = \"" + SOCK_PATH + "\"\\nallowed_uids = [0, 2000, " + uid + "]\\n' > "
                 + CFG_PATH + " && chmod 600 " + CFG_PATH + "; "
                 + "fi";
-        execSu(cmd);
+        execSuChecked(cmd);
     }
 
     public static void startDaemon(Context ctx, Set<String> skipUids, String mode,
@@ -125,15 +128,29 @@ public final class KiteCtl {
                 }
             }
         }
-        String cmd = "if [ -f " + PID_PATH + " ]; then kill -TERM $(cat " + PID_PATH
-                + ") 2>/dev/null || true; sleep 0.2; fi; "
-                + "rm -f " + LOG_PATH + "; "
+        stopDaemon();
+        String cmd = "rm -f " + LOG_PATH + "; "
                 + "nohup " + BIN_PATH + " m1-test --bpf " + BPF_PATH
                 + " --config " + CFG_PATH + skipArgs
-                + " >" + LOG_PATH + " 2>&1 </dev/null & echo $! > " + PID_PATH + "; sleep 0.9";
-        execSu(cmd);
+                + " >" + LOG_PATH + " 2>&1 </dev/null & echo $! > " + PID_PATH;
+        execSuChecked(cmd);
+        boolean ready = false;
+        for (int i = 0; i < 25; i++) {
+            Thread.sleep(150);
+            JSONObject st = sendCommand("{\"cmd\":\"status\"}");
+            if (st != null && st.optBoolean("ok", false)) {
+                ready = true;
+                break;
+            }
+        }
+        if (!ready) {
+            throw new IOException("守护进程启动超时，请检查日志");
+        }
         if (mode != null && !"rule".equals(mode)) {
-            sendCommand("{\"cmd\":\"set_mode\",\"mode\":\"" + mode + "\"}");
+            JSONObject p = new JSONObject();
+            p.put("cmd", "set_mode");
+            p.put("mode", mode);
+            sendCommand(p.toString());
         }
         if (lanProxy) {
             sendCommand("{\"cmd\":\"set_lan_proxy\",\"enabled\":true}");
@@ -157,8 +174,13 @@ public final class KiteCtl {
             applyHotspotIptables(false);
         } catch (Exception ignored) {
         }
-        execSu("if [ -f " + PID_PATH + " ]; then kill -TERM $(cat " + PID_PATH
-                + ") 2>/dev/null || true; rm -f " + PID_PATH + "; fi; sleep 0.4");
+        execSu("if [ -f " + PID_PATH + " ]; then "
+                + "PID=$(cat " + PID_PATH + " 2>/dev/null); "
+                + "if [ -n \"$PID\" ]; then "
+                + "kill -TERM $PID 2>/dev/null || true; "
+                + "for i in 1 2 3 4 5 6 7 8 9 10; do "
+                + "kill -0 $PID 2>/dev/null || break; sleep 0.15; done; "
+                + "fi; rm -f " + PID_PATH + "; fi");
     }
 
     public static boolean setAppPin(String pkg, String nodeName) {
@@ -183,6 +205,7 @@ public final class KiteCtl {
         try {
             applyHotspotIptables(enabled);
         } catch (Exception ignored) {
+            if (enabled) return false;
         }
         JSONObject resp = sendCommand("{\"cmd\":\"set_hotspot\",\"enabled\":" + enabled + "}");
         return resp != null && resp.optBoolean("ok", false);
@@ -331,6 +354,29 @@ public final class KiteCtl {
         }
     }
 
+    public static String execSuChecked(String command) throws IOException, InterruptedException {
+        Process p = new ProcessBuilder("su", "-c", command).redirectErrorStream(true).start();
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader br = new BufferedReader(
+                new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                sb.append(line).append('\n');
+            }
+        }
+        boolean done = p.waitFor(30, TimeUnit.SECONDS);
+        if (!done) {
+            p.destroyForcibly();
+            throw new IOException("su 命令执行超时");
+        }
+        String out = sb.toString().trim();
+        int code = p.exitValue();
+        if (code != 0) {
+            throw new IOException("su 命令失败 (exit=" + code + ")" + (out.isEmpty() ? "" : ": " + out));
+        }
+        return out;
+    }
+
     public static String execSu(String command) throws IOException, InterruptedException {
         Process p = new ProcessBuilder("su", "-c", command).redirectErrorStream(true).start();
         StringBuilder sb = new StringBuilder();
@@ -341,7 +387,11 @@ public final class KiteCtl {
                 sb.append(line).append('\n');
             }
         }
-        p.waitFor();
+        boolean done = p.waitFor(30, TimeUnit.SECONDS);
+        if (!done) {
+            p.destroyForcibly();
+            throw new IOException("su 命令执行超时");
+        }
         return sb.toString().trim();
     }
 }

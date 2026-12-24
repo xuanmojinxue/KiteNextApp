@@ -12,6 +12,7 @@ import java.io.OutputStreamWriter;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Set;
@@ -32,6 +33,8 @@ public final class RuleUpdater {
     public static final String KEY_RULE_SHA = "rule_geosite_sha";
     public static final String KEY_RULE_UPDATED = "rule_last_updated_ms";
     public static final String KEY_AUTO_RULES = "auto_update_rules";
+    private static final int MAX_SHA_BYTES = 4 * 1024;
+    private static final int MAX_GEOSITE_BYTES = 32 * 1024 * 1024;
 
     private static final Set<String> DIRECT_CATS = new HashSet<>(Arrays.asList(
             "CN",
@@ -70,14 +73,21 @@ public final class RuleUpdater {
     private RuleUpdater() {}
 
     public static UpdateResult checkAndUpdate(Context ctx, SharedPreferences prefs, boolean force) throws Exception {
-        String remoteSha = fetchText(GEOSITE_SHA_URL).trim().split("\\s+")[0];
+        String remoteSha = fetchText(GEOSITE_SHA_URL, MAX_SHA_BYTES).trim().split("\\s+")[0].toLowerCase();
         String localSha = prefs.getString(KEY_RULE_SHA, "");
         if (!force && !remoteSha.isEmpty() && remoteSha.equals(localSha)) {
             prefs.edit().putLong(KEY_RULE_UPDATED, System.currentTimeMillis()).apply();
             return new UpdateResult(false, 0, 0, "规则库已是最新");
         }
 
-        byte[] data = fetchBytes(GEOSITE_URL);
+        byte[] data = fetchBytes(GEOSITE_URL, MAX_GEOSITE_BYTES);
+        if (remoteSha.matches("[0-9a-f]{64}")) {
+            String actualSha = sha256Hex(data);
+            if (!remoteSha.equals(actualSha)) {
+                throw new IllegalStateException("规则库 SHA-256 校验失败");
+            }
+        }
+
         TreeSet<String> direct = new TreeSet<>();
         TreeSet<String> proxy = new TreeSet<>();
         parseGeosite(data, direct, proxy);
@@ -92,21 +102,41 @@ public final class RuleUpdater {
         writeList(directFile, "# Exported from xuanmojinxue/kite-rules-dat (CN + MERGED-*)", direct);
         writeList(proxyFile, "# Exported from xuanmojinxue/kite-rules-dat (PROXY)", proxy);
 
-        String cmd = "mkdir -p /data/adb/kite-next/rules && "
-                + "cp " + directFile.getAbsolutePath() + " /data/adb/kite-next/rules/cn_direct.txt && "
-                + "cp " + proxyFile.getAbsolutePath() + " /data/adb/kite-next/rules/proxy_domains.txt && "
-                + "chmod 644 /data/adb/kite-next/rules/cn_direct.txt /data/adb/kite-next/rules/proxy_domains.txt";
-        Process p = new ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start();
-        p.waitFor();
+        try {
+            String rulesDir = KiteCtl.RULES_DIR;
+            String cmd = "mkdir -p " + rulesDir + " && "
+                    + "cp " + directFile.getAbsolutePath() + " " + rulesDir + "/cn_direct.txt.tmp && "
+                    + "cp " + proxyFile.getAbsolutePath() + " " + rulesDir + "/proxy_domains.txt.tmp && "
+                    + "chmod 644 " + rulesDir + "/cn_direct.txt.tmp " + rulesDir + "/proxy_domains.txt.tmp && "
+                    + "test -s " + rulesDir + "/cn_direct.txt.tmp && "
+                    + "mv -f " + rulesDir + "/cn_direct.txt.tmp " + rulesDir + "/cn_direct.txt && "
+                    + "mv -f " + rulesDir + "/proxy_domains.txt.tmp " + rulesDir + "/proxy_domains.txt";
+            KiteCtl.execSuChecked(cmd);
+        } finally {
+            //noinspection ResultOfMethodCallIgnored
+            directFile.delete();
+            //noinspection ResultOfMethodCallIgnored
+            proxyFile.delete();
+        }
 
+        boolean reloaded = KiteCtl.hotReloadFromDisk();
         prefs.edit()
                 .putString(KEY_RULE_SHA, remoteSha)
                 .putLong(KEY_RULE_UPDATED, System.currentTimeMillis())
                 .apply();
-        boolean reloaded = KiteCtl.hotReloadFromDisk();
         return new UpdateResult(true, direct.size(), proxy.size(),
                 "已更新规则库：直连 " + direct.size() + " / 代理 " + proxy.size()
-                        + (reloaded ? "（已热重载）" : ""));
+                        + (reloaded ? "（已热重载）" : "（下次启动生效）"));
+    }
+
+    private static String sha256Hex(byte[] data) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        byte[] digest = md.digest(data);
+        StringBuilder sb = new StringBuilder(digest.length * 2);
+        for (byte b : digest) {
+            sb.append(String.format("%02x", b & 0xff));
+        }
+        return sb.toString();
     }
 
     private static void writeList(File out, String header, TreeSet<String> items) throws Exception {
@@ -121,25 +151,35 @@ public final class RuleUpdater {
         }
     }
 
-    private static String fetchText(String url) throws Exception {
-        return new String(fetchBytes(url), StandardCharsets.UTF_8);
+    private static String fetchText(String url, int maxBytes) throws Exception {
+        return new String(fetchBytes(url, maxBytes), StandardCharsets.UTF_8);
     }
 
-    private static byte[] fetchBytes(String urlStr) throws Exception {
+    private static byte[] fetchBytes(String urlStr, int maxBytes) throws Exception {
         HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
         conn.setConnectTimeout(12000);
         conn.setReadTimeout(30000);
-        conn.setRequestProperty("User-Agent", "KiteNextApp/0.7");
+        conn.setInstanceFollowRedirects(false);
+        conn.setRequestProperty("User-Agent", "KiteNextApp/0.9");
         try {
             int code = conn.getResponseCode();
             if (code != 200) {
                 throw new IllegalStateException("HTTP " + code);
             }
+            long cl = conn.getContentLengthLong();
+            if (cl > maxBytes) {
+                throw new IllegalStateException("响应体超过大小上限: " + cl);
+            }
             try (InputStream in = conn.getInputStream();
                  ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
                 byte[] buf = new byte[16384];
                 int n;
+                long total = 0;
                 while ((n = in.read(buf)) > 0) {
+                    total += n;
+                    if (total > maxBytes) {
+                        throw new IllegalStateException("下载内容超过大小上限");
+                    }
                     bos.write(buf, 0, n);
                 }
                 return bos.toByteArray();
@@ -163,7 +203,7 @@ public final class RuleUpdater {
                 if (!readVarint(data, pos, end, tmp)) break;
                 int len = (int) tmp[0];
                 pos = (int) tmp[1];
-                if (len < 0 || pos + len > end) break;
+                if (len < 0 || len > end - pos) break;
                 if (fnum == 1) {
                     parseOneSite(data, pos, pos + len, directOut, proxyOut);
                 }
@@ -190,7 +230,7 @@ public final class RuleUpdater {
                 if (!readVarint(data, pos, end, tmp)) break;
                 int len = (int) tmp[0];
                 pos = (int) tmp[1];
-                if (len < 0 || pos + len > end) break;
+                if (len < 0 || len > end - pos) break;
                 if (fnum == 1) {
                     code = new String(data, pos, len, StandardCharsets.UTF_8).toUpperCase();
                 } else if (fnum == 2 && code != null) {
@@ -231,7 +271,7 @@ public final class RuleUpdater {
                 if (!readVarint(data, pos, end, tmp)) break;
                 int len = (int) tmp[0];
                 pos = (int) tmp[1];
-                if (len < 0 || pos + len > end) break;
+                if (len < 0 || len > end - pos) break;
                 if (fnum == 2) {
                     val = new String(data, pos, len, StandardCharsets.UTF_8).trim().toLowerCase();
                     while (val.endsWith(".")) {

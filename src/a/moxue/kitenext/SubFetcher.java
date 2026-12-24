@@ -17,6 +17,9 @@ import java.nio.charset.StandardCharsets;
  * share links directly, then hands the payload file to {@code kite-next sync-sub --from-file}.
  */
 public final class SubFetcher {
+    private static final int MAX_SUB_BYTES = 2 * 1024 * 1024;
+    private static final int MAX_REDIRECTS = 5;
+
     private SubFetcher() {}
 
     public static String syncFromInput(Context ctx, String input) throws Exception {
@@ -27,6 +30,9 @@ public final class SubFetcher {
         } else if (trimmed.startsWith("vless://")
                 || trimmed.startsWith("hysteria2://")
                 || trimmed.startsWith("hy2://")) {
+            if (trimmed.length() > MAX_SUB_BYTES) {
+                throw new IllegalArgumentException("节点链接超过大小上限");
+            }
             body = trimmed + "\n";
         } else {
             throw new IllegalArgumentException("请输入 https:// 订阅地址或 vless:// / hysteria2:// 节点链接");
@@ -38,7 +44,7 @@ public final class SubFetcher {
             try (FileOutputStream fos = new FileOutputStream(tmp)) {
                 fos.write(body.getBytes(StandardCharsets.UTF_8));
             }
-            return KiteCtl.execSu(
+            return KiteCtl.execSuChecked(
                     KiteCtl.BIN_PATH + " sync-sub --from-file " + tmp.getAbsolutePath()
                             + " --out " + KiteCtl.CFG_PATH + " 2>&1");
         } finally {
@@ -48,28 +54,53 @@ public final class SubFetcher {
         }
     }
 
-    private static String downloadHttps(String urlStr) throws Exception {
-        HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
-        conn.setConnectTimeout(12000);
-        conn.setReadTimeout(20000);
-        conn.setInstanceFollowRedirects(true);
-        conn.setRequestProperty("User-Agent", "KiteNext/0.8");
-        try {
-            int code = conn.getResponseCode();
-            if (code != 200) {
-                throw new IllegalStateException("订阅 HTTP " + code);
+    private static String downloadHttps(String initialUrl) throws Exception {
+        String current = initialUrl;
+        for (int hops = 0; hops <= MAX_REDIRECTS; hops++) {
+            if (!current.startsWith("https://")) {
+                throw new IllegalStateException("拒绝非 HTTPS 重定向");
             }
-            try (InputStream in = conn.getInputStream();
-                 ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
-                byte[] buf = new byte[16384];
-                int n;
-                while ((n = in.read(buf)) > 0) {
-                    bos.write(buf, 0, n);
+            HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
+            conn.setConnectTimeout(12000);
+            conn.setReadTimeout(20000);
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestProperty("User-Agent", "KiteNext/0.9");
+            try {
+                int code = conn.getResponseCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String loc = conn.getHeaderField("Location");
+                    if (loc == null || loc.isEmpty()) {
+                        throw new IllegalStateException("订阅重定向缺少 Location");
+                    }
+                    URL resolved = new URL(new URL(current), loc);
+                    current = resolved.toString();
+                    continue;
                 }
-                return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+                if (code != 200) {
+                    throw new IllegalStateException("订阅 HTTP " + code);
+                }
+                long cl = conn.getContentLengthLong();
+                if (cl > MAX_SUB_BYTES) {
+                    throw new IllegalStateException("订阅体积超过 2 MiB 上限");
+                }
+                try (InputStream in = conn.getInputStream();
+                     ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
+                    byte[] buf = new byte[16384];
+                    int n;
+                    long total = 0;
+                    while ((n = in.read(buf)) > 0) {
+                        total += n;
+                        if (total > MAX_SUB_BYTES) {
+                            throw new IllegalStateException("订阅体积超过 2 MiB 上限");
+                        }
+                        bos.write(buf, 0, n);
+                    }
+                    return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+                }
+            } finally {
+                conn.disconnect();
             }
-        } finally {
-            conn.disconnect();
         }
+        throw new IllegalStateException("订阅重定向次数过多");
     }
 }
