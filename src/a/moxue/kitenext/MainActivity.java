@@ -71,6 +71,7 @@ public final class MainActivity extends Activity {
     private static final String KEY_AUTO_SUB = "auto_sub";
     private static final String KEY_LAST_SYNC = "last_sub_sync_ms";
     private static final long AUTO_SYNC_INTERVAL_MS = 6L * 60L * 60L * 1000L;
+    private static final long AUTO_RULE_INTERVAL_MS = 24L * 60L * 60L * 1000L;
     private static final String KEY_SKIP_UIDS = "skip_uids";
 
     // Dynamic theme colors (auto follows system Day/Night)
@@ -264,6 +265,7 @@ public final class MainActivity extends Activity {
         refreshStatus(false);
         refreshLogs();
         maybeAutoSyncSub();
+        maybeAutoUpdateRules();
     }
 
     @Override
@@ -575,6 +577,7 @@ public final class MainActivity extends Activity {
         optLp.topMargin = dp(10);
         addSwitchRow(optCard, "启动时自动测速选最快", KEY_AUTO_PROBE, true);
         addSwitchRow(optCard, "定期自动同步订阅 (6h)", KEY_AUTO_SUB, false);
+        addSwitchRow(optCard, "自动更新规则库 (kite-rules-dat)", RuleUpdater.KEY_AUTO_RULES, true);
         p.addView(optCard, optLp);
 
         // Protocol Filter Bar (All / Reality / Hy2)
@@ -766,7 +769,17 @@ public final class MainActivity extends Activity {
         appsHint.setTextColor(MUTED);
         appsHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         appsHint.setPadding(dp(4), dp(10), dp(4), dp(6));
-        p.addView(appsHint);
+
+        LinearLayout ruleBar = new LinearLayout(this);
+        ruleBar.setOrientation(LinearLayout.HORIZONTAL);
+        ruleBar.setGravity(Gravity.CENTER_VERTICAL);
+        ruleBar.addView(appsHint, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        Button updateRulesBtn = makeBtn("更新规则库", SURFACE_ALT, BLUE, true);
+        updateRulesBtn.setPadding(dp(12), dp(6), dp(12), dp(6));
+        updateRulesBtn.setOnClickListener(v -> updateRulesNow(true));
+        ruleBar.addView(updateRulesBtn, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(34)));
+        p.addView(ruleBar);
 
         ScrollView sv = new ScrollView(this);
         appListContainer = new LinearLayout(this);
@@ -890,6 +903,29 @@ public final class MainActivity extends Activity {
             runOnUiThread(() -> powerRing.setEnabled(true));
             refreshStatus(false);
             refreshLogs();
+        });
+    }
+
+    private void maybeAutoUpdateRules() {
+        if (!prefs.getBoolean(RuleUpdater.KEY_AUTO_RULES, true)) return;
+        long last = prefs.getLong(RuleUpdater.KEY_RULE_UPDATED, 0L);
+        if (System.currentTimeMillis() - last < AUTO_RULE_INTERVAL_MS) return;
+        updateRulesNow(false);
+    }
+
+    private void updateRulesNow(boolean force) {
+        if (force) toast("正在检查 kite-rules-dat 更新...");
+        bg.execute(() -> {
+            try {
+                RuleUpdater.UpdateResult res = RuleUpdater.checkAndUpdate(this, prefs, force);
+                if (force || res.updated) {
+                    toast(res.message);
+                }
+            } catch (Exception e) {
+                if (force) {
+                    toast("规则更新失败: " + e.getMessage());
+                }
+            }
         });
     }
 
